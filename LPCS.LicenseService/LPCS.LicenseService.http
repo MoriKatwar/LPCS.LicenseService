@@ -1,0 +1,6 @@
+@LPCS.LicenseService_HostAddress = http://localhost:5011
+
+GET {{LPCS.LicenseService_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
