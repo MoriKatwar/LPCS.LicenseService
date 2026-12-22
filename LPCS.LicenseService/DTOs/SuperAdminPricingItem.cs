@@ -30,4 +30,14 @@
         DateTimeOffset CreatedAt,
         DateTimeOffset UpdatedAt
     );
+
+    public record SuperAdminPricingRow(
+       string SkuId,
+       string ProductName,
+       string SkuPartNumber,
+       decimal? PartnerPrice,         // Partner Center / catalog list price
+       decimal? ErpPrice,
+       string Segment,
+       string CurrencyCode
+   );
 }

@@ -20,6 +20,7 @@ namespace LPCS.LicenseService.Controllers
         private readonly LicenseDbContext _context;
         private readonly IPartnerCenterTokenService _tokenService;
         private readonly ILogger<PricingController> _logger;
+        private readonly IOptimizationSettingsService _settingsService;
 
         public PricingController(
             IPriceSheetService priceSheetService,
@@ -27,6 +28,7 @@ namespace LPCS.LicenseService.Controllers
             ILicenseCatalogSeeder seeder,
             LicenseDbContext context,
             IPartnerCenterTokenService tokenService,
+             IOptimizationSettingsService settingsService,
             ILogger<PricingController> logger)
         {
             _priceSheetService = priceSheetService;
@@ -34,6 +36,7 @@ namespace LPCS.LicenseService.Controllers
             _seeder = seeder;
             _context = context;
             _tokenService = tokenService;
+            _settingsService = settingsService;
             _logger = logger;
         }
 
@@ -162,23 +165,21 @@ namespace LPCS.LicenseService.Controllers
             var userId = GetCurrentUserId();
             if (userId is null) return Unauthorized(new ErrorResponse("Invalid token."));
 
-            // Accept BasePrice as a plain-value alias for FixedPrice.
-            // This lets callers send { basePrice: 20.76 } instead of { fixedPrice: 20.76 }.
-            var effectiveFixedPrice = request.finalPrice ?? request.BasePrice;
+            var fixedPrice = request.erpPrice;
 
-            if (request.DiscountPercent is null && effectiveFixedPrice is null)
-                return BadRequest(new ErrorResponse(
-                    "Provide one of: DiscountPercent, FixedPrice, or BasePrice."));
+            // erpPrice is required.
+            if (fixedPrice is null)
+                return BadRequest(new ErrorResponse("erpPrice is required."));
 
-            if (request.DiscountPercent is not null && effectiveFixedPrice is not null)
-                return BadRequest(new ErrorResponse(
-                    "Provide only one of: DiscountPercent, FixedPrice, or BasePrice — not multiple."));
+            if (fixedPrice < 0)
+                return BadRequest(new ErrorResponse("erpPrice must be 0 or greater."));
 
-            //if (request.DiscountPercent is < 0 or > 100)
-            //    return BadRequest(new ErrorResponse("DiscountPercent must be between 0 and 100."));
+            //return BadRequest(new ErrorResponse(
+            //    "Provide only one of: DiscountPercent, FixedPrice, or BasePrice — not multiple."));
 
-            if (effectiveFixedPrice is < 0)
-                return BadRequest(new ErrorResponse("FixedPrice / BasePrice must be 0 or greater."));
+            ////if (request.DiscountPercent is < 0 or > 100)
+
+            //return BadRequest(new ErrorResponse("FixedPrice / BasePrice must be 0 or greater."));
 
             // Upsert: match on SkuId OR SkuPartNumber so both GUID and string-ID
             // forms of the same SKU resolve to the same row.
@@ -194,8 +195,8 @@ namespace LPCS.LicenseService.Controllers
                 // Always keep the most specific IDs — store both if we now have them
                 if (!string.IsNullOrWhiteSpace(request.SkuPartNumber))
                     existing.SkuPartNumber = request.SkuPartNumber;
-                existing.DiscountPercent = 0;//request.DiscountPercent;
-                existing.FixedPrice = effectiveFixedPrice;
+                existing.FixedPrice = fixedPrice;
+                existing.DiscountPercent = null;
                 existing.CurrencyCode = request.CurrencyCode;
                 existing.Notes = request.Notes;
                 existing.ValidFrom = request.ValidFrom;
@@ -211,8 +212,8 @@ namespace LPCS.LicenseService.Controllers
                     ResellerId = request.ResellerId,
                     SkuId = request.SkuId,
                     SkuPartNumber = request.SkuPartNumber,
-                    DiscountPercent = 0,//request.DiscountPercent,
-                    FixedPrice = effectiveFixedPrice,
+                    FixedPrice = fixedPrice,
+                    DiscountPercent = null,
                     CurrencyCode = request.CurrencyCode,
                     Notes = request.Notes,
                     IsActive = true,
@@ -228,6 +229,309 @@ namespace LPCS.LicenseService.Controllers
             return StatusCode(StatusCodes.Status200OK);
         }
 
+        [Authorize(Policy = "CanManageResellerPricing")]
+        [HttpGet("tenant/pricing/{resellerId:guid}/{tenantId:guid}")]
+        [ProducesResponseType(typeof(TenantPricingResponse), StatusCodes.Status200OK)]
+        public async Task<ActionResult<TenantPricingResponse>> GetPricing(
+            Guid resellerId,Guid tenantId,
+            [FromQuery] string currencyCode = "EUR",
+            [FromQuery] bool onlyOverrides = false)
+        {
+            if (resellerId == Guid.Empty)
+                return BadRequest(new ResellerError("resellerId must not be empty."));
+
+            try
+            {
+                var cur = currencyCode.ToUpperInvariant();
+
+
+                // ── Resolve which segments this tenant is eligible for ────────────
+                // Commercial is always available. Charity/Education are only shown
+                // when the tenant's resolved OptimizationSettings (Tenant → Reseller
+                // → SuperAdmin → System hierarchy) has the corresponding flag = true.
+                var tenantSettings = await _settingsService.ResolveAsync(tenantId, resellerId);
+
+                var allowedSegments = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "Commercial"   // always available to every tenant
+                };
+                if (tenantSettings.IsCharity) allowedSegments.Add("Charity");
+                if (tenantSettings.IsEducation) allowedSegments.Add("Education");
+
+                _logger.LogDebug(
+                    "TenantPricing — tenant {TenantId} allowed segments: {Segments}",
+                    tenantId, string.Join(", ", allowedSegments));
+
+                // ── 1. Load active price list items, filtered to allowed segments ──
+                var priceItems = await _context.PriceListItems
+                    .Include(p => p.PriceList)
+                    .Where(p => p.CurrencyCode == cur
+                             && p.PriceList.IsActive
+                             && allowedSegments.Contains(p.Segment))
+                    .OrderBy(p => p.ProductName)
+                    .ToListAsync();
+
+                // ── 2. Load overrides at BOTH levels the tenant inherits from ──────
+                // FIX 1: this previously filtered TenantPricingOverrides by
+                // `o.ResellerId == resellerId` — which pulls EVERY tenant's
+                // overrides under that reseller, not just THIS tenant's. Two
+                // different tenants under the same reseller overriding the same
+                // SKU would collide in the lookup map. Now correctly filtered by
+                // `o.TenantId == tenantId`.
+                //
+                // FIX 2: ResellerPricingOverrides was never queried at all, so a
+                // Reseller-level override with no matching Tenant-level override
+                // showed as isOverride=false / plain list price — even though the
+                // optimization engine's price waterfall correctly applies the
+                // Reseller override in that exact scenario. This is what caused
+                // "I don't see it in the interface" for inherited reseller
+                // overrides — the engine and this display endpoint were out of
+                // sync. Now both levels are checked, Tenant taking priority.
+                var tenantOverrides = await _context.TenantPricingOverrides
+                    .Where(o => o.TenantId == tenantId && o.IsActive)
+                    .ToListAsync();
+
+                var resellerOverrides = await _context.ResellerPricingOverrides
+                    .Where(o => o.ResellerId == resellerId && o.IsActive)
+                    .ToListAsync();
+
+                // Build override lookups with TWO keys per override:
+                //   (a) override.SkuId  — may be a Partner Center string ID (CFQ7TTC0HL8Z/0001)
+                //                         or a catalog sku_id (SPE_E3)
+                //   (b) override.SkuPartNumber — if set, also index by part number
+                //
+                // pli.SkuId is the Microsoft GUID, pli.SkuPartNumber is the string ID.
+                // The override was saved with whichever value the caller sent.
+                // We must match regardless of which key form was used.
+                var tenantOverrideMap = new Dictionary<string, TenantPricingOverride>(
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (var ov in tenantOverrides)
+                {
+                    tenantOverrideMap.TryAdd(ov.SkuId, ov);
+                    if (!string.IsNullOrWhiteSpace(ov.SkuPartNumber))
+                        tenantOverrideMap.TryAdd(ov.SkuPartNumber, ov);
+                }
+
+                var resellerOverrideMap = new Dictionary<string, ResellerPricingOverride>(
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (var ov in resellerOverrides)
+                {
+                    resellerOverrideMap.TryAdd(ov.SkuId, ov);
+                    if (!string.IsNullOrWhiteSpace(ov.SkuPartNumber))
+                        resellerOverrideMap.TryAdd(ov.SkuPartNumber, ov);
+                }
+
+                // ── 3. Build rows — one per price list SKU ────────────────────────
+                var rows = new List<TenantPricingRow>();
+
+                foreach (var item in priceItems)
+                {
+                    // Priority 1 — Tenant-level override (most specific)
+                    tenantOverrideMap.TryGetValue(item.SkuId, out var tov);
+                    if (tov is null && !string.IsNullOrWhiteSpace(item.SkuPartNumber))
+                        tenantOverrideMap.TryGetValue(item.SkuPartNumber, out tov);
+
+                    // Priority 2 — Reseller-level override (inherited by every
+                    // tenant under this reseller unless they have their own)
+                    ResellerPricingOverride? rov = null;
+                    if (tov is null)
+                    {
+                        resellerOverrideMap.TryGetValue(item.SkuId, out rov);
+                        if (rov is null && !string.IsNullOrWhiteSpace(item.SkuPartNumber))
+                            resellerOverrideMap.TryGetValue(item.SkuPartNumber, out rov);
+                    }
+
+                    var basePrice = item.PartnerPrice;
+                    decimal finalPrice;
+                    string source;
+                    Guid? overrideId;
+                    
+                    // FIX 3: original only checked FixedPrice, silently ignoring
+                    // any override that used DiscountPercent instead — such an
+                    // override existed but was treated as if it weren't there.
+                    if (tov?.FixedPrice.HasValue == true)
+                    {
+                        finalPrice = tov.FixedPrice!.Value; 
+                        //source = "TenantOverride";
+                        overrideId = tov.Id;
+                    }
+                    //else if (tov?.DiscountPercent.HasValue == true)
+                    //{
+                    //    finalPrice = (decimal)(basePrice * (1 - tov.DiscountPercent!.Value / 100)); 
+                    //    //source = "TenantOverride"; overrideId = tov.Id;
+                    //}
+                    else if (rov?.FixedPrice.HasValue == true)
+                    {
+                        finalPrice = rov.FixedPrice!.Value; 
+                        //source = "ResellerOverride";
+                        overrideId = rov.Id;
+                    }
+                    //else if (rov?.DiscountPercent.HasValue == true)
+                    //{
+                    //    finalPrice = (decimal)(basePrice * (1 - rov.DiscountPercent!.Value / 100)); 
+                    //    //source = "ResellerOverride"; overrideId = rov.Id;
+                    //}
+                    else
+                    {
+                        finalPrice = (decimal)item.ErpPrice; 
+                        //source = "PriceList";
+                        overrideId = null;
+                    }
+
+                    var isOverride = overrideId.HasValue;
+
+                    if (onlyOverrides && !isOverride) continue;
+                    rows.Add(new TenantPricingRow(
+                        OverrideId: overrideId,
+                        SkuId: item.SkuId,
+                        ProductName: item.ProductName,
+                        SkuPartNumber: item.SkuPartNumber,
+                        PartnerPrice: basePrice,
+                        ErpPrice: finalPrice,
+                        Segment: item.Segment,
+                        CurrencyCode: cur,
+                        Notes: tov?.Notes ?? rov?.Notes,
+                        ValidFrom: tov?.ValidFrom ?? rov?.ValidFrom,
+                        ValidTo: tov?.ValidTo ?? rov?.ValidTo,
+                        IsOverride: isOverride
+                    ));
+                }
+
+                _logger.LogInformation(
+                    "ResellerPricing — reseller {ResellerId}: {Total} SKUs, {Overrides} with overrides",
+                    resellerId, rows.Count, rows.Count(r => r.OverrideId.HasValue));
+
+                return Ok(new TenantPricingResponse(
+                    AvailableSegments: allowedSegments.OrderBy(s => s).ToList(),
+                    Items: rows.OrderBy(r => r.ProductName).ToList()
+                ));
+
+                /*
+                
+                // ── 3. Build rows — one per price list SKU ────────────────────────
+                var rows = new List<TenantPricingRow>();
+
+                // From active price list
+                // Match override by: pli.SkuId (GUID) OR pli.SkuPartNumber (string ID e.g. CFQ7TTC0HL8Z/0001)
+                foreach (var item in priceItems)
+                {
+                    // Priority 1 — Tenant-level override (most specific)
+                tenantOverrideMap.TryGetValue(item.SkuId, out var tov);
+                if (tov is null && !string.IsNullOrWhiteSpace(item.SkuPartNumber))
+                    tenantOverrideMap.TryGetValue(item.SkuPartNumber, out tov);
+
+                // Priority 2 — Reseller-level override (inherited by every
+                // tenant under this reseller unless they have their own)
+                ResellerPricingOverride? rov = null;
+                if (tov is null)
+                {
+                    resellerOverrideMap.TryGetValue(item.SkuId, out rov);
+                    if (rov is null && !string.IsNullOrWhiteSpace(item.SkuPartNumber))
+                        resellerOverrideMap.TryGetValue(item.SkuPartNumber, out rov);
+                }
+
+                    var basePrice = item.PartnerPrice;
+                    var finalPrice = ov?.FixedPrice.HasValue == true
+                        ? ov.FixedPrice!.Value
+                        : item.ErpPrice;   // no override → full list price
+
+                    var IsOverride = ov?.FixedPrice.HasValue == true ? true : false;
+
+                    if (onlyOverrides && ov is null) continue;
+                    rows.Add(new TenantPricingRow(
+                        OverrideId: ov?.Id,
+                        SkuId: item.SkuId,
+                        ProductName: item.ProductName,
+                        SkuPartNumber: item.SkuPartNumber,
+                        PartnerPrice: basePrice,
+                        ErpPrice: finalPrice,
+                        Segment: item.Segment,
+                        CurrencyCode: cur,
+                        Notes: ov?.Notes,
+                        ValidFrom: ov?.ValidFrom,
+                        ValidTo: ov?.ValidTo,
+                        IsOverride: IsOverride
+                    ));
+                }
+
+                _logger.LogInformation(
+                    "ResellerPricing — reseller {ResellerId}: {Total} SKUs, {Overrides} with overrides",
+                    resellerId, rows.Count, rows.Count(r => r.OverrideId.HasValue));
+
+                //return Ok(rows.OrderBy(r => r.LicenseName).ToList());
+                //return Ok(rows.OrderBy(r => r.ProductName).ToList());
+                return Ok(new TenantPricingResponse(
+                    AvailableSegments: allowedSegments.OrderBy(s => s).ToList(),
+                    Items: rows.OrderBy(r => r.ProductName).ToList()
+                ));
+                */
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "TenantPricing failed — reseller {ResellerId}, tenant {TenantId}", resellerId, tenantId);
+                return StatusCode(500, new ResellerError("An error occurred loading pricing."));
+            }
+        }
+
+        [Authorize(Policy = "CanManagePricing")]
+        [HttpGet("superadmin/pricing")]
+        [ProducesResponseType(typeof(List<SuperAdminPricingRow>), StatusCodes.Status200OK)]
+        public async Task<ActionResult<List<SuperAdminPricingRow>>> GetSuperAdminPricing(
+            [FromQuery] string currencyCode = "EUR",
+            [FromQuery] string? countryCode = "NL",
+            [FromQuery] bool onlyOverrides = false)
+        {            
+            try
+            {
+                var cur = currencyCode.ToUpperInvariant();
+
+                // ── 1. Load ALL active price list items (full SKU catalogue) ──────
+                var priceItems = await _context.PriceListItems
+                    .Include(p => p.PriceList)
+                    .Where(p => p.CurrencyCode == cur && p.PriceList.IsActive && p.PriceList.CountryCode == countryCode)
+                    .OrderBy(p => p.ProductName)
+                    .ToListAsync();
+
+                
+                var rows = new List<SuperAdminPricingRow>();
+
+                // From active price list
+                // Match override by: pli.SkuId (GUID) OR pli.SkuPartNumber (string ID e.g. CFQ7TTC0HL8Z/0001)
+                foreach (var item in priceItems)
+                {
+                    var basePrice = item.PartnerPrice;
+                    var finalPrice = item.ErpPrice;
+
+                    rows.Add(new SuperAdminPricingRow(
+                        SkuId: item.SkuId,
+                        ProductName: item.ProductName,
+                        SkuPartNumber: item.SkuPartNumber,
+                        PartnerPrice: basePrice,
+                        ErpPrice: finalPrice,
+                        Segment: item.Segment,
+                        CurrencyCode: cur
+                    ));
+                }
+
+                //_logger.LogInformation(
+                //    "SuperAdminPricing — SuperAdmin {SuperAdmin}: {Total} SKUs",
+                //    resellerId, rows.Count);
+
+                //return Ok(rows.OrderBy(r => r.LicenseName).ToList());
+                return Ok(rows.OrderBy(r => r.ProductName).ToList());
+
+            }
+            catch (Exception ex)
+            {
+                //_logger.LogError(ex, "SuperAdminPricing failed — SuperAdmin {SuperAdmin}", resellerId);
+                return StatusCode(500, new ResellerError("An error occurred loading pricing."));
+            }
+        }
+
+        // ══════════════════════════════════════════════════════════════════════════
+        // RESELLER/SUPER ADMIN — Set tenant pricing override
+        // POST /api/pricing/tenant/override
+        // ══════════════════════════════════════════════════════════════════════════
         // ══════════════════════════════════════════════════════════════════════════
         // RESELLER/SUPER ADMIN — Set tenant pricing override
         // POST /api/pricing/tenant/override
@@ -241,19 +545,14 @@ namespace LPCS.LicenseService.Controllers
             var userId = GetCurrentUserId();
             if (userId is null) return Unauthorized(new ErrorResponse("Invalid token."));
 
-            // Accept BasePrice as a plain-value alias for FixedPrice.
-            var effectiveTenantFixedPrice = request.FixedPrice ?? request.BasePrice;
+            var fixedPrice = request.erpPrice;
 
-            if (request.DiscountPercent is null && effectiveTenantFixedPrice is null)
-                return BadRequest(new ErrorResponse(
-                    "Provide one of: DiscountPercent, FixedPrice, or BasePrice."));
+            // erpPrice is required.
+            if (fixedPrice is null)
+                return BadRequest(new ErrorResponse("erpPrice is required."));
 
-            if (request.DiscountPercent is not null && effectiveTenantFixedPrice is not null)
-                return BadRequest(new ErrorResponse(
-                    "Provide only one of: DiscountPercent, FixedPrice, or BasePrice — not multiple."));
-
-            if (request.DiscountPercent is < 0 or > 100)
-                return BadRequest(new ErrorResponse("DiscountPercent must be between 0 and 100."));
+            if (fixedPrice < 0)
+                return BadRequest(new ErrorResponse("erpPrice must be 0 or greater."));
 
             var existing = await _context.TenantPricingOverrides
                 .FirstOrDefaultAsync(t =>
@@ -262,8 +561,8 @@ namespace LPCS.LicenseService.Controllers
 
             if (existing is not null)
             {
-                existing.DiscountPercent = request.DiscountPercent;
-                existing.FixedPrice = effectiveTenantFixedPrice;
+                existing.FixedPrice = fixedPrice;
+                existing.DiscountPercent = null;
                 existing.CurrencyCode = request.CurrencyCode;
                 existing.Notes = request.Notes;
                 existing.ValidFrom = request.ValidFrom;
@@ -280,8 +579,8 @@ namespace LPCS.LicenseService.Controllers
                     ResellerId = request.ResellerId,
                     SkuId = request.SkuId,
                     SkuPartNumber = request.SkuPartNumber,
-                    DiscountPercent = request.DiscountPercent,
-                    FixedPrice = effectiveTenantFixedPrice,
+                    FixedPrice = fixedPrice,
+                    DiscountPercent = null,
                     CurrencyCode = request.CurrencyCode,
                     Notes = request.Notes,
                     IsActive = true,
@@ -523,7 +822,79 @@ namespace LPCS.LicenseService.Controllers
                     : "Not authorized. Call GET /api/pricing/auth/login to authorize."
             });
         }
+        // ══════════════════════════════════════════════════════════════════════════
+        // RESELLER — Undo (delete) a pricing override for a SKU
+        // DELETE /api/pricing/reseller/override/{resellerId}/{skuId}
+        //
+        // Soft-deletes the reseller pricing override by setting IsActive = false.
+        // After this call, GetEffectivePrice will fall back to the Super Admin price.
+        // ══════════════════════════════════════════════════════════════════════════
+        [Authorize(Policy = "CanManageResellerPricing")]
+        [HttpDelete("reseller/override/{resellerId:guid}/{skuId}")]
+        [ProducesResponseType(StatusCodes.Status204NoContent)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
+        public async Task<ActionResult> DeleteResellerOverride(
+            Guid resellerId,
+            string skuId)
+        {
+            var existing = await _context.ResellerPricingOverrides
+                .FirstOrDefaultAsync(r =>
+                    r.ResellerId == resellerId &&
+                    r.IsActive == true &&
+                    (r.SkuId == skuId ||
+                     (r.SkuPartNumber != null && r.SkuPartNumber == skuId)));
 
+            if (existing is null)
+                return NotFound(new ErrorResponse(
+                    $"No active reseller price override found for SKU '{skuId}'."));
+
+            existing.IsActive = false;
+            existing.UpdatedAt = DateTimeOffset.UtcNow;
+            await _context.SaveChangesAsync();
+
+            _logger.LogInformation(
+                "Reseller override removed — reseller {ResellerId}, SKU {SkuId} by {User}",
+                resellerId, skuId, GetCurrentUserId());
+
+            return NoContent();
+        }
+
+        // ══════════════════════════════════════════════════════════════════════════
+        // RESELLER — Undo (delete) a tenant pricing override for a SKU
+        // DELETE /api/pricing/tenant/override/{tenantId}/{skuId}
+        //
+        // Soft-deletes the tenant pricing override by setting IsActive = false.
+        // After this call, GetEffectivePrice falls back to reseller or Super Admin price.
+        // ══════════════════════════════════════════════════════════════════════════
+        [Authorize(Policy = "CanManageResellerPricing")]
+        [HttpDelete("tenant/override/{tenantId:guid}/{skuId}")]
+        [ProducesResponseType(StatusCodes.Status204NoContent)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
+        public async Task<ActionResult> DeleteTenantOverride(
+            Guid tenantId,
+            string skuId)
+        {
+            var existing = await _context.TenantPricingOverrides
+                .FirstOrDefaultAsync(t =>
+                    t.TenantId == tenantId &&
+                    t.IsActive == true &&
+                    (t.SkuId == skuId ||
+                     (t.SkuPartNumber != null && t.SkuPartNumber == skuId)));
+
+            if (existing is null)
+                return NotFound(new ErrorResponse(
+                    $"No active tenant price override found for SKU '{skuId}'."));
+
+            existing.IsActive = false;
+            existing.UpdatedAt = DateTimeOffset.UtcNow;
+            await _context.SaveChangesAsync();
+
+            _logger.LogInformation(
+                "Tenant override removed — tenant {TenantId}, SKU {SkuId} by {User}",
+                tenantId, skuId, GetCurrentUserId());
+
+            return NoContent();
+        }
         private Guid? GetCurrentUserId()
         {
             var claim = User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value

@@ -9,6 +9,8 @@ namespace LPCS.LicenseService.Infrastructure
 
         // ── Read-only mirrors — owned by ImportService ────────────────────────────
         public DbSet<ResellerMirror> Resellers => Set<ResellerMirror>();
+        public DbSet<TenantMirror> Tenants => Set<TenantMirror>();   // ← NEW
+
         // ── Read-only mirror of sku_product_names (owned by LicenseService) ────────
         public DbSet<SkuFeatureMap> SkuFeatureMaps => Set<SkuFeatureMap>();
 
@@ -52,6 +54,12 @@ namespace LPCS.LicenseService.Infrastructure
             // Reseller mirror — owned by lpcs_auth, read-only here
             modelBuilder.Entity<ResellerMirror>()
                 .ToTable("resellers")
+                .ToTable(t => t.ExcludeFromMigrations());
+
+            // NEW — mirrors AuthService's tenants table (read-only, same pattern
+            // as ResellerMirror and TenantUser above).
+            modelBuilder.Entity<TenantMirror>()
+                .ToTable("tenants")
                 .ToTable(t => t.ExcludeFromMigrations());
 
             modelBuilder.Entity<TenantUser>()

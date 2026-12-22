@@ -59,7 +59,7 @@ builder.Services.AddAuthorization(options =>
 {
     // ── Hierarchy policies ────────────────────────────────────────────────────
     options.AddPolicy("SuperAdminOnly", p => p.RequireRole("super_admin"));
-    options.AddPolicy("ResellerOrAbove", p => p.RequireRole("super_admin", "reseller_admin"));
+    options.AddPolicy("ResellerOrAbove", p => p.RequireRole("super_admin", "reseller_admin", "tenant_admin"));
     options.AddPolicy("TenantOrAbove", p => p.RequireRole("super_admin", "reseller_admin", "tenant_admin"));
     options.AddPolicy("TenantAccess", p => p.RequireRole("super_admin", "reseller_admin", "tenant_admin", "tenant_viewer"));
     options.AddPolicy("AnyAuthenticatedUser", p => p.RequireRole(
@@ -75,6 +75,7 @@ builder.Services.AddAuthorization(options =>
         ctx.User.HasClaim("permission", "superadmin:pricing:read")));
     options.AddPolicy("CanManageResellerPricing", p => p.RequireAssertion(ctx =>
         ctx.User.IsInRole("super_admin") || ctx.User.IsInRole("reseller_admin") ||
+        ctx.User.IsInRole("tenant_admin") ||
         ctx.User.HasClaim("permission", "reseller:pricing:write")));
     options.AddPolicy("CanViewResellerPricing", p => p.RequireAssertion(ctx =>
         ctx.User.IsInRole("super_admin") || ctx.User.IsInRole("reseller_admin") ||
@@ -133,13 +134,17 @@ builder.Services.AddScoped<IActivityClassifier, ActivityClassifier>();
 builder.Services.AddScoped<IFeatureMapper, FeatureMapper>();
 builder.Services.AddScoped<IOptimizationEngine, OptimizationEngine>();
 builder.Services.AddScoped<IOptimizationOrchestrator, OptimizationOrchestrator>();
-
+// Product Mapping — LicenseComponentMap CRUD
+builder.Services.AddScoped<IProductMappingService, ProductMappingService>();
 // Catalog seeder — idempotent, runs once at startup
 builder.Services.AddScoped<ILicenseCatalogSeeder, LicenseCatalogSeeder>();
+builder.Services.AddScoped<IPriceResolutionService, PriceResolutionService>();
 
 // ── Scheduled Jobs ────────────────────────────────────────────────────────────
 // Imports Partner Center price sheet on the 1st of each month automatically.
 builder.Services.AddHostedService<ScheduledPriceSheetJob>();
+builder.Services.AddHostedService<OptimizationScheduledJob>();
+
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
 builder.Services.AddCors(options =>

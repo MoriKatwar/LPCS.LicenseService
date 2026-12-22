@@ -41,6 +41,6 @@
 
     public interface IFeatureMapper
     {
-        Task<int> MapTenantFeaturesAsync(Guid tenantId);
+        Task<int> MapTenantFeaturesAsync(Guid tenantId, Guid resellerId);
     }
 }

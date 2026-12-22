@@ -5,179 +5,191 @@ using System.ComponentModel.DataAnnotations.Schema;
 namespace LPCS.LicenseService.Domain
 {
     // ══════════════════════════════════════════════════════════════════════════════
-    // OPTIMIZATION SETTINGS — configurable thresholds per level
+    // OPTIMIZATION SETTINGS — 5-level hierarchical inheritance
     //
-    // Priority (highest wins):
-    //   Tenant   → if a tenant row exists with is_active = true
-    //   Reseller → if a reseller row exists with is_active = true
-    //   SuperAdmin → the platform-wide default (scope = 'platform', always exists)
+    // Scope hierarchy (lowest wins = highest priority):
+    //   system     → hardcoded platform defaults (never in DB, always in code)
+    //   superadmin → global platform row(s) set by SuperAdmin
+    //   reseller   → reseller_id set, applies to all tenants under that reseller
+    //   tenant     → tenant_id set, applies to all users in that tenant
+    //   user       → tenant_user_id set, applies to one specific user only
     //
-    // Each row is scoped to exactly one level via nullable FK columns:
-    //   scope = 'platform'  → tenant_id = null, reseller_id = null  (super admin default)
-    //   scope = 'reseller'  → reseller_id set, tenant_id = null
-    //   scope = 'tenant'    → tenant_id set,   reseller_id = null
+    // Resolution order (highest priority first):
+    //   user → tenant → reseller → superadmin → system defaults
     //
-    // Settings covered:
-    //   Exchange plan thresholds  — mailbox size boundaries for Kiosk / Plan1 / Plan2
-    //   Activity thresholds       — days-since-last-activity for Active / Idle / Inactive
-    //   Inactivity action         — what to recommend for inactive users
+    // All settings fields are nullable.
+    //   null   = "inherit from parent scope"
+    //   non-null = override at this scope
     //
-    // All threshold fields are nullable — null means "inherit from parent level".
-    // The resolver fills nulls from the next level up (Tenant → Reseller → Platform).
+    // Permission model:
+    //   superadmin scope  → writable by SuperAdmin only
+    //   reseller scope    → writable by SuperAdmin + Reseller
+    //   tenant scope      → writable by SuperAdmin + Reseller
+    //   user scope        → writable by SuperAdmin + Reseller
+    //   Read-only for end users at all scopes.
     // ══════════════════════════════════════════════════════════════════════════════
 
     [Table("optimization_settings")]
     [Index(nameof(Scope), Name = "idx_os_scope")]
     [Index(nameof(ResellerId), Name = "idx_os_reseller")]
     [Index(nameof(TenantId), Name = "idx_os_tenant")]
+    [Index(nameof(TenantUserId), Name = "idx_os_user")]
     public class OptimizationSettings
     {
-        [Key]
-        [Column("id")]
-        public Guid Id { get; set; }
+        [Key][Column("id")] public Guid Id { get; set; }
 
-        /// <summary>"platform" | "reseller" | "tenant"</summary>
+        /// <summary>
+        /// Discriminator: "superadmin" | "reseller" | "tenant" | "user"
+        /// "system" scope is never stored in DB — it is the hardcoded PlatformDefaults.
+        /// </summary>
         [Required]
         [MaxLength(20)]
         [Column("scope")]
-        public string Scope { get; set; } = "platform";
+        public string Scope { get; set; } = "superadmin";
 
-        /// <summary>Null for platform and tenant scope rows.</summary>
+        // ── Scope foreign keys (only the relevant key is set per scope) ──────────
+
+        /// <summary>Set when Scope = "reseller". FK → resellers.id</summary>
         [Column("reseller_id")]
         public Guid? ResellerId { get; set; }
 
-        /// <summary>Null for platform and reseller scope rows.</summary>
+        /// <summary>Set when Scope = "tenant". FK → tenants.id</summary>
         [Column("tenant_id")]
         public Guid? TenantId { get; set; }
 
-        // ── Exchange plan thresholds ──────────────────────────────────────────────
-        // Mailbox < KioskMaxGb              → Exchange Kiosk
-        // KioskMaxGb ≤ mailbox < Plan1MaxGb → Exchange Plan 1
-        // mailbox ≥ Plan1MaxGb              → Exchange Plan 2
-        // Null = inherit from parent level. Platform defaults: 2 GB / 50 GB.
+        /// <summary>Set when Scope = "user". FK → tenant_users.id</summary>
+        [Column("tenant_user_id")]
+        public Guid? TenantUserId { get; set; }
 
+        // ── Exchange thresholds ───────────────────────────────────────────────────
         [Column("exchange_kiosk_max_gb", TypeName = "numeric(8,2)")]
         public decimal? ExchangeKioskMaxGb { get; set; }
 
         [Column("exchange_plan1_max_gb", TypeName = "numeric(8,2)")]
         public decimal? ExchangePlan1MaxGb { get; set; }
 
+        // ── OneDrive thresholds ───────────────────────────────────────────────────
+        [Column("onedrive_kiosk_max_gb", TypeName = "numeric(10,2)")]
+        public decimal? OneDriveKioskMaxGb { get; set; }
+
+        [Column("onedrive_plan1_max_gb", TypeName = "numeric(10,2)")]
+        public decimal? OneDrivePlan1MaxGb { get; set; }
+
         // ── Activity thresholds ───────────────────────────────────────────────────
-        // Days since last M365 activity across all products.
-        // 0 – ActiveThresholdDays           → Active
-        // ActiveThresholdDays – IdleThresholdDays → Idle
-        // > IdleThresholdDays               → Inactive
-        // Platform defaults: 30 days active, 90 days idle.
+        [Column("active_threshold_days")] public int? ActiveThresholdDays { get; set; }
+        [Column("idle_threshold_days")] public int? IdleThresholdDays { get; set; }
+        [Column("long_idle_threshold_days")] public int? LongIdleThresholdDays { get; set; }
 
-        [Column("active_threshold_days")]
-        public int? ActiveThresholdDays { get; set; }
-
-        [Column("idle_threshold_days")]
-        public int? IdleThresholdDays { get; set; }
-
-        /// <summary>
-        /// Days since last activity below which a user is classified LongIdle.
-        /// LongIdle is treated the same as Inactive by the engine.
-        /// Platform default: 180 days.
-        /// </summary>
-        [Column("long_idle_threshold_days")]
-        public int? LongIdleThresholdDays { get; set; }
-
-        // ── Inactivity action ─────────────────────────────────────────────────────
-        // What recommendation to generate for Inactive users.
-        // "Remove"   = recommend removing the license entirely
-        // "Downgrade"= recommend downgrading to cheapest available SKU
-        // "Flag"     = flag for manual review, no automatic recommendation
-        // Platform default: "Downgrade"
-
+        // ── Inactive user handling ────────────────────────────────────────────────
         [MaxLength(20)]
         [Column("inactive_user_action")]
         public string? InactiveUserAction { get; set; }
 
-        // ── Frontline / Kiosk override ────────────────────────────────────────────
-        // When true, users with no desktop Office usage are recommended F-tier SKUs
-        // instead of E-tier even if their current SKU is E-tier.
-        // Platform default: true
-
-        [Column("allow_frontline_downgrade")]
-        public bool? AllowFrontlineDowngrade { get; set; }
-
-        // ── Minimum license floor ─────────────────────────────────────────────────
-        // Never recommend a SKU cheaper than this tier, regardless of usage.
-        // e.g. "BusinessBasic" = don't recommend F1 for business users.
-        // Null = no floor (recommend cheapest valid SKU).
-
+        [Column("allow_frontline_downgrade")] public bool? AllowFrontlineDowngrade { get; set; }
         [MaxLength(50)]
         [Column("minimum_tier_floor")]
         public string? MinimumTierFloor { get; set; }
 
-        // ── Tenant segment ────────────────────────────────────────────────────────
-        // Commercial | Charity — stored at tenant scope to drive ERP price selection.
-        // Null at platform/reseller scope (segment is per-tenant, not per-reseller).
-        [MaxLength(20)]
-        [Column("tenant_type")]
-        public string? TenantType { get; set; }
+        // ── Segment ───────────────────────────────────────────────────────────────
+        [MaxLength(20)][Column("tenant_type")] public string? TenantType { get; set; }
+        [Column("is_charity")] public bool? IsCharity { get; set; }
+        [Column("is_education")] public bool? IsEducation { get; set; }
 
-        [Required]
-        [Column("is_active")]
-        public bool IsActive { get; set; } = true;
+        // ── Security add-ons: Auto | Ignore | Plan1 | Plan2 ──────────────────────
+        [MaxLength(10)][Column("defender_endpoint")] public string? DefenderEndpoint { get; set; }
+        [MaxLength(10)][Column("defender_office365")] public string? DefenderOffice365 { get; set; }
+        [MaxLength(10)][Column("entra_id")] public string? EntraId { get; set; }
+        [MaxLength(10)][Column("intune")] public string? Intune { get; set; }
 
-        [Required]
-        [Column("created_by")]
-        public Guid CreatedBy { get; set; }
+        // ── Environment: Auto | Ignore | Required ────────────────────────────────
+        [MaxLength(10)][Column("windows_enterprise")] public string? WindowsEnterprise { get; set; }
+        [MaxLength(10)][Column("sharepoint_usage")] public string? SharePointUsage { get; set; }
 
-        [Required]
-        [Column("updated_by")]
-        public Guid UpdatedBy { get; set; }
+        // ── Compliance features ───────────────────────────────────────────────────
+        [Column("information_protection")] public bool? InformationProtection { get; set; }
+        [Column("insider_risk_management")] public bool? InsiderRiskManagement { get; set; }
+        [Column("ediscovery_audit")] public bool? EDiscoveryAudit { get; set; }
+        [Column("local_office_usage")] public bool? LocalOfficeUsage { get; set; }
 
-        [Required]
-        [Column("created_at")]
-        public DateTimeOffset CreatedAt { get; set; }
-
-        [Required]
-        [Column("updated_at")]
-        public DateTimeOffset UpdatedAt { get; set; }
+        // ── Lifecycle ─────────────────────────────────────────────────────────────
+        [Column("is_active")] public bool IsActive { get; set; } = true;
+        [Column("created_by")] public Guid? CreatedBy { get; set; }
+        [Column("updated_by")] public Guid? UpdatedBy { get; set; }
+        [Required][Column("created_at")] public DateTimeOffset CreatedAt { get; set; }
+        [Required][Column("updated_at")] public DateTimeOffset UpdatedAt { get; set; }
     }
-
-    // ── Resolved settings — returned by IOptimizationSettingsService ──────────────
-    // All fields are non-nullable — nulls have been filled from parent levels.
 
     public class ResolvedOptimizationSettings
     {
+        // ── Thresholds ────────────────────────────────────────────────────────────
         public decimal ExchangeKioskMaxGb { get; set; } = 2m;
         public decimal ExchangePlan1MaxGb { get; set; } = 50m;
+        public decimal OneDriveKioskMaxGb { get; set; } = 2m;
+        public decimal OneDrivePlan1MaxGb { get; set; } = 1024m;
+
+        // ── Activity ──────────────────────────────────────────────────────────────
         public int ActiveThresholdDays { get; set; } = 30;
         public int IdleThresholdDays { get; set; } = 90;
-        /// <summary>Last sign-in ≤ this → LongIdle (treated as inactive by engine). Default 180.</summary>
         public int LongIdleThresholdDays { get; set; } = 180;
         public string InactiveUserAction { get; set; } = "Downgrade";
         public bool AllowFrontlineDowngrade { get; set; } = true;
         public string? MinimumTierFloor { get; set; } = null;
-        /// <summary>Commercial | Charity — controls ERP price selection in engine.</summary>
-        public string? TenantType { get; set; } = null;
 
-        /// <summary>Which level these settings were resolved from.</summary>
+        // ── Segments (GAP 3 FIX) ──────────────────────────────────────────────────
+        public string? TenantType { get; set; } = null;
+        public bool IsCharity { get; set; } = false;
+        public bool IsEducation { get; set; } = false;
+        // Commercial is always true — not stored
+
+        /// <summary>Effective segment for price-list selection. Priority: Charity > Education > Commercial.</summary>
+        public string EffectiveSegment =>
+            IsCharity ? "Charity" :
+            IsEducation ? "Education" :
+            TenantType ?? "Commercial";
+
+        // ── Detection: Defender/Entra/Intune (GAP 1 FIX: Auto|Ignore|Plan1|Plan2) ─
+        public string DefenderEndpoint { get; set; } = "Auto";
+        public string DefenderOffice365 { get; set; } = "Auto";
+        public string EntraId { get; set; } = "Auto";
+        public string Intune { get; set; } = "Auto";
+
+        // ── Detection: Windows/SharePoint (GAP 2 FIX: Auto|Ignore|Required) ───────
+        public string WindowsEnterprise { get; set; } = "Auto";
+        public string SharePointUsage { get; set; } = "Auto";
+
+        // ── Environment ───────────────────────────────────────────────────────────
+        public bool InformationProtection { get; set; } = false;
+        public bool InsiderRiskManagement { get; set; } = false;
+        public bool EDiscoveryAudit { get; set; } = false;
+        public bool LocalOfficeUsage { get; set; } = false;
+
+        public string? UserTypeOverride { get; set; } = null;
         public string ResolvedFrom { get; set; } = "platform";
 
-        // ── Helper — maps mailbox size to Exchange plan using resolved thresholds ──
-        public string? DetermineExchangePlan(decimal? sizeGb) => sizeGb switch
+        // ── Helpers ───────────────────────────────────────────────────────────────
+        public string? DetermineExchangePlan(decimal? gb) => gb switch
         {
             null => null,
-            _ when sizeGb < ExchangeKioskMaxGb => "Kiosk",
-            _ when sizeGb >= ExchangeKioskMaxGb
-                 && sizeGb < ExchangePlan1MaxGb => "Plan1",
+            _ when gb < ExchangeKioskMaxGb => "Kiosk",
+            _ when gb < ExchangePlan1MaxGb => "Plan1",
             _ => "Plan2"
         };
 
-        // ── Helper — maps days-inactive to activity status ────────────────────────
-        public string DetermineActivityStatus(int? daysSinceLastActivity) =>
-            daysSinceLastActivity switch
-            {
-                null => "Inactive",
-                _ when daysSinceLastActivity <= ActiveThresholdDays => "Active",
-                _ when daysSinceLastActivity <= IdleThresholdDays => "Idle",
-                _ when daysSinceLastActivity <= LongIdleThresholdDays => "LongIdle",
-                _ => "Inactive"
-            };
+        public string? DetermineOneDrivePlan(decimal? gb) => gb switch
+        {
+            null => null,
+            _ when gb < OneDriveKioskMaxGb => "Kiosk",
+            _ when gb < OneDrivePlan1MaxGb => "Plan1",
+            _ => "Plan2"
+        };
+
+        public string DetermineActivityStatus(int? days) => days switch
+        {
+            null => "Inactive",
+            _ when days <= ActiveThresholdDays => "Active",
+            _ when days <= IdleThresholdDays => "Idle",
+            _ when days <= LongIdleThresholdDays => "LongIdle",
+            _ => "Inactive"
+        };
     }
 }

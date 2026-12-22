@@ -151,11 +151,11 @@ namespace LPCS.LicenseService.Services
             {
                 Id = Guid.NewGuid(),
                 PriceListId = priceList.Id,
-                SkuId = $"{r.ProductId}/{r.SkuId}",
+                SkuId = $"{r.ProductId}:{r.SkuId}",
                 SkuPartNumber = r.SkuTitle,
                 ProductName = r.ProductTitle,
                 ProductFamily = ExtractFamily(r.Tags),
-                Segment = ExtractSegment(r.Tags),
+                Segment = r.Segment,//ExtractSegment(r.Tags),
                 BillingFrequency = r.BillingPlan ?? MapTermDuration(r.TermDuration),
                 // Clamp to 12 integer digits max — Partner Center CSVs occasionally contain
                 // aggregate annual prices (e.g. 415610.40) instead of per-user monthly.

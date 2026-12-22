@@ -68,23 +68,23 @@ namespace LPCS.LicenseService.Services
             all.Add(skuId);   // the SKU itself counts as an include
 
             // Email tier
-            if (req.NeedsEmailPlan2 && !Includes(all, "EXCHANGEENTERPRISE")) return false;
-            if (req.NeedsEmailPlan1 && !Includes(all, "EXCHANGESTANDARD", "EXCHANGEENTERPRISE")) return false;
-            if (req.NeedsEmailKiosk && !Includes(all, "EXCHANGEDESKLESS", "EXCHANGESTANDARD", "EXCHANGEENTERPRISE")) return false;
+            if (req.NeedsEmailPlan2 && !Includes(all, "ExOnline_Plan2")) return false;
+            if (req.NeedsEmailPlan1 && !Includes(all, "ExOnline_Plan1", "ExOnline_Plan2")) return false;
+            if (req.NeedsEmailKiosk && !Includes(all, "EXCHANGEDESKLESS", "ExOnline_Plan1", "ExOnline_Plan2")) return false;
 
             // Collaboration
-            if (req.NeedsTeams && !Includes(all, "Microsoft_Teams_EEA_New", "Teams_Ess")) return false;
-            //if (req.NeedsSharePoint && !Includes(all, "SHAREPOINTSTANDARD", "SHAREPOINTENTERPRISE", "NonPurch_SharepointKiosk")) return false;
-            if (req.NeedsSharePoint && !Includes(all, "SHAREPOINTSTANDARD", "SHAREPOINTENTERPRISE")) return false;
-            //if (req.NeedsOneDrive && !Includes(all, "WACONEDRIVESTANDARD", "WACONEDRIVEENTERPRISE", "NonPurch_OneDriveKiosk")) return false;
-            if (req.NeedsOneDrive && !Includes(all, "WACONEDRIVESTANDARD", "WACONEDRIVEENTERPRISE")) return false;
+            if (req.NeedsTeams && !Includes(all, "MS_Teams_EEA", "Teams_Ess")) return false;
+            //if (req.NeedsSharePoint && !Includes(all, "Sharepoint_Plan1", "Sharepoint_Plan2", "NonPurch_SharepointKiosk")) return false;
+            if (req.NeedsSharePoint && !Includes(all, "Sharepoint_Plan1", "Sharepoint_Plan2")) return false;
+            //if (req.NeedsOneDrive && !Includes(all, "Onedrive_Plan1", "Onedrive_Plan2", "NonPurch_OneDriveKiosk")) return false;
+            if (req.NeedsOneDrive && !Includes(all, "Onedrive_Plan1", "Onedrive_Plan2")) return false;
 
             // Desktop Office Apps
-            if (req.NeedsOfficeApps && !Includes(all, "OFFICESUBSCRIPTION", "O365_BUSINESS")) return false;
+            if (req.NeedsOfficeApps && !Includes(all, "Apps_for_Enterprise", "O365_BUSINESS")) return false;
 
             // Advanced
-            if (req.NeedsAdvancedCompliance && !Includes(all, "EXCHANGEARCHIVE_ADDON", "EXCHANGEENTERPRISE")) return false;
-            if (req.NeedsAdvancedSecurity && !Includes(all, "DEFENDER_ENDPOINT_P1", "Def_EP_Plan2", "Def_Suite")) return false;
+            if (req.NeedsAdvancedCompliance && !Includes(all, "ExOnline_Arch", "ExOnline_Plan2")) return false;
+            if (req.NeedsAdvancedSecurity && !Includes(all, "Def_EP_Plan1", "Def_EP_Plan2", "Def_Suite")) return false;
             if (req.NeedsAdvancedAnalytics && !Includes(all, "POWER_BI_PRO", "PBI_PREMIUM_PER_USER")) return false;
 
             return true;

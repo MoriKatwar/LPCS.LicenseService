@@ -310,7 +310,7 @@ namespace LPCS.LicenseService.Services
                 {
                     // Get the highest-value licence assigned to this user
                     var assignments = user.LicenseAssignments
-                        .Where(a => a.AssignmentStatus == "Active")
+                        .Where(a => (a.AssignmentStatus == "Active" || a.AssignmentStatus == "Warning"))
                         .ToList();
 
                     // Build licence string from BOTH ProductName and SkuPartNumber
@@ -367,8 +367,17 @@ namespace LPCS.LicenseService.Services
                 }
 
                 // ── Mailbox / Exchange plan ───────────────────────────────────────
+                // FIX: Only classify User-type mailboxes (mirrors ComputeExchangeOnline).
+                // Shared mailboxes, room and equipment mailboxes are RecipientType != "User"
+                // and must NOT get a Kiosk/Plan1/Plan2 plan — they inflate F-tier counts.
+
                 var mailboxGb = mb?.MailboxSizeGb;
-                var exchangePlan = resolved.DetermineExchangePlan(mailboxGb);
+                var recipientType = (mb?.RecipientType ?? "").Trim();
+                var isUserMailbox = string.IsNullOrEmpty(recipientType) ||
+                    recipientType.Equals("User", StringComparison.OrdinalIgnoreCase);
+                var exchangePlan = isUserMailbox
+                    ? resolved.DetermineExchangePlan(mailboxGb)
+                    : null;   // shared/room/equipment mailbox — no Exchange plan assigned
 
                 // ── OneDrive storage ──────────────────────────────────────────────
                 var oneDriveGb = od?.StorageUsedGb;

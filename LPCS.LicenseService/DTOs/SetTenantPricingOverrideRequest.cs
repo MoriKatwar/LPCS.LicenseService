@@ -16,6 +16,7 @@
         string? CurrencyCode,
         string? Notes,
         DateOnly? ValidFrom,
-        DateOnly? ValidTo
+        DateOnly? ValidTo,
+        decimal? erpPrice
     );
 }   

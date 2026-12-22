@@ -57,23 +57,29 @@ namespace LPCS.LicenseService.Controllers
 
             try
             {
-                // ── Tenant IDs under this reseller (from auth service via shared DB) ──
-                // tenant_users and optimization_summaries are keyed by TenantId;
-                // we receive the reseller's tenant list from the JWT claims or the
-                // query below using the lpcs_data optimization summaries.
-                // Summaries written by the engine carry tenantId — no auth DB needed.
+                // FIX: previously loaded TenantOptimizationSummaries/TenantUsers
+                // with NO filtering at all — every tenant on the ENTIRE platform,
+                // not just this reseller's. resellerId was accepted as a route
+                // parameter but never actually used to scope any query — a
+                // cross-reseller data leak. Now resolved via TenantMirror (the
+                // read-only mirror of AuthService's tenants table, same pattern
+                // as ResellerMirror/TenantUser) BEFORE anything else runs.
+                var tenantIdSet = await _context.Tenants
+                    .Where(t => t.ResellerId == resellerId && t.IsActive)
+                    .Select(t => t.Id)
+                    .ToHashSetAsync();
+
                 var summaries = await _context.TenantOptimizationSummaries
+                    .Where(s => tenantIdSet.Contains(s.TenantId))
                     .ToListAsync();
 
                 // ── Load all tenant user counts ───────────────────────────────────
                 var userCountByTenant = await _context.TenantUsers
+                    .Where(u => tenantIdSet.Contains(u.TenantId))
                     .GroupBy(u => u.TenantId)
                     .Select(g => new { TenantId = g.Key, Count = g.Count() })
                     .ToDictionaryAsync(x => x.TenantId, x => x.Count);
 
-                // For the reseller dashboard we aggregate summaries passed in the
-                // request or all available — reseller_id is not on optimization_summaries.
-                // Use ?tenantIds= filter for scoped queries (front-end passes its tenants).
                 var totalTenants = summaries.Count;
                 var totalUsers = userCountByTenant.Values.Sum();
                 var totalMonthlySpend = Math.Round(summaries.Sum(s => s.CurrentMonthlySpend), 2);
@@ -149,10 +155,25 @@ namespace LPCS.LicenseService.Controllers
 
             try
             {
-                // Load summaries filtered to tenantIds if provided
-                var summaryQuery = _context.TenantOptimizationSummaries.AsQueryable();
-                if (tenantIds is { Length: > 0 })
-                    summaryQuery = summaryQuery.Where(s => tenantIds.Contains(s.TenantId));
+                // FIX: resellerId was never used to scope this query — tenantIds
+                // was OPTIONAL, so omitting it (or a caller supplying tenant IDs
+                // belonging to a DIFFERENT reseller) returned unfiltered,
+                // platform-wide data. The authoritative tenant list is now always
+                // resolved from resellerId first; any caller-supplied tenantIds
+                // narrows WITHIN that set (via Intersect) rather than replacing
+                // it — a caller can never see a tenant outside their own reseller,
+                // no matter what tenantIds they pass.
+                var ownedTenantIds = await _context.Tenants
+                    .Where(t => t.ResellerId == resellerId && t.IsActive)
+                    .Select(t => t.Id)
+                    .ToListAsync();
+
+                var effectiveTenantIds = tenantIds is { Length: > 0 }
+                    ? ownedTenantIds.Intersect(tenantIds).ToHashSet()
+                    : ownedTenantIds.ToHashSet();
+
+                var summaryQuery = _context.TenantOptimizationSummaries
+                    .Where(s => effectiveTenantIds.Contains(s.TenantId));
 
                 var summaries = await summaryQuery.ToListAsync();
                 var tenantIdSet = summaries.Select(s => s.TenantId).ToHashSet();
@@ -233,6 +254,7 @@ namespace LPCS.LicenseService.Controllers
         public async Task<ActionResult<List<ResellerPricingRow>>> GetPricing(
             Guid resellerId,
             [FromQuery] string currencyCode = "EUR",
+            [FromQuery] string? countryCode = "NL",
             [FromQuery] bool onlyOverrides = false)
         {
             if (resellerId == Guid.Empty)
@@ -245,7 +267,7 @@ namespace LPCS.LicenseService.Controllers
                 // ── 1. Load ALL active price list items (full SKU catalogue) ──────
                 var priceItems = await _context.PriceListItems
                     .Include(p => p.PriceList)
-                    .Where(p => p.CurrencyCode == cur && p.PriceList.IsActive)
+                    .Where(p => p.CurrencyCode == cur && p.PriceList.IsActive && p.PriceList.CountryCode == countryCode)
                     .OrderBy(p => p.ProductName)
                     .ToListAsync();
 
@@ -287,15 +309,15 @@ namespace LPCS.LicenseService.Controllers
                     if (ov is null && !string.IsNullOrWhiteSpace(item.SkuPartNumber))
                         overrideMap.TryGetValue(item.SkuPartNumber, out ov);
 
-                    var basePrice = item.ListPrice;
+                    var basePrice = item.PartnerPrice;
                     var finalPrice = ov?.FixedPrice.HasValue == true
                         ? ov.FixedPrice!.Value
-                        : ov?.DiscountPercent.HasValue == true
-                            ? basePrice * (1 - ov.DiscountPercent!.Value / 100)
-                            : basePrice;   // no override → full list price
+                        : item.ErpPrice;   // no override → full list price
+
+                    var IsOverride = ov?.FixedPrice.HasValue == true ? true : false;
 
                     if (onlyOverrides && ov is null) continue;
-
+                    /*
                     rows.Add(new ResellerPricingRow(
                         OverrideId: ov?.Id,
                         SkuId: item.SkuId,
@@ -309,6 +331,21 @@ namespace LPCS.LicenseService.Controllers
                         Notes: ov?.Notes,
                         ValidFrom: ov?.ValidFrom,
                         ValidTo: ov?.ValidTo
+                    ));
+                    */
+                    rows.Add(new ResellerPricingRow(
+                        OverrideId: ov?.Id,
+                        SkuId: item.SkuId,
+                        ProductName: item.ProductName,
+                        SkuPartNumber: item.SkuPartNumber,
+                        PartnerPrice: basePrice,
+                        ErpPrice: finalPrice,
+                        Segment: item.Segment,
+                        CurrencyCode: cur,
+                        Notes: ov?.Notes,
+                        ValidFrom: ov?.ValidFrom,
+                        ValidTo: ov?.ValidTo,
+                        IsOverride: IsOverride
                     ));
                 }
 
@@ -344,7 +381,9 @@ namespace LPCS.LicenseService.Controllers
                     "ResellerPricing — reseller {ResellerId}: {Total} SKUs, {Overrides} with overrides",
                     resellerId, rows.Count, rows.Count(r => r.OverrideId.HasValue));
 
-                return Ok(rows.OrderBy(r => r.LicenseName).ToList());
+                //return Ok(rows.OrderBy(r => r.LicenseName).ToList());
+                return Ok(rows.OrderBy(r => r.ProductName).ToList());
+
             }
             catch (Exception ex)
             {
@@ -372,9 +411,20 @@ namespace LPCS.LicenseService.Controllers
 
             try
             {
-                var summaryQuery = _context.TenantOptimizationSummaries.AsQueryable();
-                if (tenantIds is { Length: > 0 })
-                    summaryQuery = summaryQuery.Where(s => tenantIds.Contains(s.TenantId));
+                // FIX: same class of bug as GetTenants — resellerId was never
+                // used to scope this query. Authoritative tenant list resolved
+                // first, any caller-supplied tenantIds narrows WITHIN it.
+                var ownedTenantIds = await _context.Tenants
+                    .Where(t => t.ResellerId == resellerId && t.IsActive)
+                    .Select(t => t.Id)
+                    .ToListAsync();
+
+                var effectiveTenantIds = tenantIds is { Length: > 0 }
+                    ? ownedTenantIds.Intersect(tenantIds).ToHashSet()
+                    : ownedTenantIds.ToHashSet();
+
+                var summaryQuery = _context.TenantOptimizationSummaries
+                    .Where(s => effectiveTenantIds.Contains(s.TenantId));
 
                 var summaries = await summaryQuery.OrderByDescending(s => s.TotalMonthlySaving).ToListAsync();
 
@@ -406,8 +456,12 @@ namespace LPCS.LicenseService.Controllers
                     .ToList();
 
                 // ── Report 3: Optimization summary ────────────────────────────────
+                // FIX: was filtering directly on the raw (client-supplied,
+                // unvalidated) tenantIds parameter — bypassing the resellerId
+                // scoping applied above entirely. Now uses effectiveTenantIds,
+                // same authoritative + intersected set as the rest of this method.
                 var totalRecs = await _context.UserLicenseRecommendations
-                    .Where(r => tenantIds == null || tenantIds.Length == 0 || tenantIds.Contains(r.TenantId))
+                    .Where(r => effectiveTenantIds.Contains(r.TenantId))
                     .GroupBy(r => r.Status)
                     .Select(g => new { Status = g.Key, Count = g.Count() })
                     .ToDictionaryAsync(x => x.Status, x => x.Count);

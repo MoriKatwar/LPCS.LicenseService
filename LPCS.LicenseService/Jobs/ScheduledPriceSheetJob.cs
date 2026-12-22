@@ -56,8 +56,8 @@ namespace LPCS.LicenseService.Jobs
 
         private async Task RunImportAsync(CancellationToken ct)
         {
-            var marketsRaw = _config["PriceSheetJob:Markets"] ?? "US";
-            var currenciesRaw = _config["PriceSheetJob:CurrencyCodes"] ?? "USD";
+            var marketsRaw = _config["PriceSheetJob:Markets"] ?? "NL";
+            var currenciesRaw = _config["PriceSheetJob:CurrencyCodes"] ?? "EUR";
 
             var markets = marketsRaw.Split(',', StringSplitOptions.TrimEntries);
             var currencies = currenciesRaw.Split(',', StringSplitOptions.TrimEntries);

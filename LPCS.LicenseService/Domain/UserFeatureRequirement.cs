@@ -41,6 +41,11 @@ namespace LPCS.LicenseService.Domain
         [Column("needs_advanced_compliance")] public bool NeedsAdvancedCompliance { get; set; } // E3/E5 compliance
         [Column("needs_advanced_security")] public bool NeedsAdvancedSecurity { get; set; } // Defender/E5
 
+        // ── Device management & security add-ons ──────────────────────────────────
+        [Column("needs_intune")] public bool NeedsIntune { get; set; } // Microsoft Intune Plan 1
+        [Column("needs_defender_endpoint")] public bool NeedsDefenderEndpoint { get; set; } // Defender for Endpoint P1+
+        [Column("needs_windows_enterprise")] public bool NeedsWindowsEnterprise { get; set; } // Windows 10/11 Enterprise
+
         // ── Feature tier summary ──────────────────────────────────────────────────
         // Minimum tier required to satisfy all feature needs
         [Required]

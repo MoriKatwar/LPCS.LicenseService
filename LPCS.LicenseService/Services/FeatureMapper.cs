@@ -1,4 +1,6 @@
 ﻿using LPCS.LicenseService.Domain;
+using LPCS.LicenseService.DTOs;
+using LPCS.LicenseService.Engine;
 using LPCS.LicenseService.Infrastructure;
 using LPCS.LicenseService.Interfaces;
 using Microsoft.EntityFrameworkCore;
@@ -8,42 +10,47 @@ namespace LPCS.LicenseService.Services
     public class FeatureMapper : IFeatureMapper
     {
         private readonly LicenseDbContext _context;
+        private readonly IOptimizationSettingsService _settings;
         private readonly ILogger<FeatureMapper> _logger;
+        private readonly IPriceResolutionService _priceResolver;
 
-        public FeatureMapper(LicenseDbContext context, ILogger<FeatureMapper> logger)
+
+        public FeatureMapper(
+            LicenseDbContext context,
+            IOptimizationSettingsService settings,
+            ILogger<FeatureMapper> logger,
+            IPriceResolutionService priceResolver)
         {
             _context = context;
+            _settings = settings;
             _logger = logger;
+            _priceResolver = priceResolver;
         }
 
-        public async Task<int> MapTenantFeaturesAsync(Guid tenantId)
+        public async Task<int> MapTenantFeaturesAsync(Guid tenantId, Guid resellerId)
         {
             _logger.LogInformation("Step 2 — FeatureMapper starting for tenant {TenantId}", tenantId);
 
             var now = DateTimeOffset.UtcNow;
 
-            // Load catalog once — used for MinimumTier resolution via solver
-            var catalog = await _context.LicenseComponentMaps
-                .Where(c => c.IsActive)
-                .ToListAsync();
+            // ── Resolve tenant settings (needed by RequiredComponentBuilder.Build) ─
+            // FIX CS7036: Build(profile) → Build(profile, settings)
+            var resolved = await _settings.ResolveAsync(tenantId, resellerId);
 
-            var resolver = new CatalogResolver(catalog);
+            // ── Load catalog + build PreparedCatalog (BitSet-based) ───────────────
+            // FIX CS1503 arg2: ClampIfPresent expects BitSet not HashSet<string>
+            // FIX CS1503 arg3: ClampIfPresent expects PreparedCatalog not string
+            var (allSkus, prepared) = await CatalogEngine.PrepareFromDbAsync(_context);
 
-            // Flat priceMap: SkuId → erp_commercial (Step 2 uses ERP only — no live prices needed)
-            var priceMap = catalog
-                .Where(c => c.Purchasable && c.ErpCommercial > 0)
-                .ToDictionary(c => c.SkuId, c => c.ErpCommercial);
-
-            // All catalog component IDs (for unknown-component filter)
             var allCatalogIds = new HashSet<string>(
-                catalog.Select(c => c.SkuId),
+                allSkus.Select(c => c.SkuId),
                 StringComparer.OrdinalIgnoreCase);
 
+            // ── Load profiles + assignments ───────────────────────────────────────
             var profiles = await _context.UserActivityProfiles
                 .Where(p => p.TenantId == tenantId)
                 .ToListAsync();
 
-            // Load current assignments for coverage calculation
             var assignments = await _context.UserLicenseAssignments
                 .Where(a => a.TenantId == tenantId && a.AssignmentStatus == "Active")
                 .ToListAsync();
@@ -60,7 +67,7 @@ namespace LPCS.LicenseService.Services
 
             foreach (var profile in profiles)
             {
-                // ── Boolean flags (kept for report/diagnostic use) ────────────────
+                // ── Boolean feature flags ─────────────────────────────────────────
                 var needsEmail = profile.UsesExchange || profile.RequiredExchangePlan != null;
                 var needsEmailKiosk = profile.RequiredExchangePlan is "Kiosk" or "Kiosk+Archiving";
                 var needsEmailPlan1 = profile.RequiredExchangePlan is "Plan1" or "Plan 1" or "Plan 1+Archiving";
@@ -76,35 +83,48 @@ namespace LPCS.LicenseService.Services
                 var needsAdvancedSecurity = false;
                 var needsAdvancedAnalytics = false;
 
-                // ── MinimumTier via solver (replaces sku_feature_map scan) ────────
-                var userAssignments = assignmentsByUser.GetValueOrDefault(profile.TenantUserId, new());
+                // Device management columns — sourced from UserActivityProfile
+                // (populated by SyncDeviceUsageAsync / InventoryMerger).
+                var needsIntune = profile.UsesIntune;
+                var needsDefenderEndpoint = profile.UsesDefender;
+                var needsWindowsEnterprise = profile.UsesWindowsEnterprise;
 
-                var currentCoverage = BuildCurrentCoverageComponents(userAssignments, catalog, resolver);
+                // ── Build current coverage (BitSet) ───────────────────────────────
+                var userAssignments = assignmentsByUser.GetValueOrDefault(
+                    profile.TenantUserId, new List<UserLicenseAssignment>());
 
-                var requiredRaw = RequiredComponentBuilder.Build(profile);
+                // FIX CS1503 arg2: BuildCurrentCoverage returns BitSet (not HashSet<string>)
+                var currentCoverage = BuildCurrentCoverage(userAssignments, prepared);
 
-                // Clamp tiers to what user currently has
-                TierClampRules.ClampIfPresent(requiredRaw, currentCoverage,
-                    "EXCHANGEDESKLESS", "EXCHANGESTANDARD", "EXCHANGEENTERPRISE");
-                //TierClampRules.ClampIfPresent(requiredRaw, currentCoverage,
-                //    "NonPurch_OneDriveKiosk", "WACONEDRIVESTANDARD", "WACONEDRIVEENTERPRISE");
-                //TierClampRules.ClampIfPresent(requiredRaw, currentCoverage,
-                //    "NonPurch_SharepointKiosk", "SHAREPOINTSTANDARD", "SHAREPOINTENTERPRISE");
-                TierClampRules.ClampIfPresent(requiredRaw, currentCoverage,
-                     "WACONEDRIVESTANDARD", "WACONEDRIVEENTERPRISE");
-                TierClampRules.ClampIfPresent(requiredRaw, currentCoverage,
-                    "SHAREPOINTSTANDARD", "SHAREPOINTENTERPRISE");
+                // ── Build required components ─────────────────────────────────────
+                // FIX CS7036: Build requires (profile, settings) — both args mandatory
+                var requiredRaw = RequiredComponentBuilder.Build(profile, resolved);
 
+                // ── Tier clamp ladders ────────────────────────────────────────────
+                // FIX CS1503 arg2+3: ClampIfPresent(HashSet, BitSet, PreparedCatalog, params string[])
+                // Old call: ClampIfPresent(required, currentCoverage, "A", "B", "C")
+                //               arg3 was a string — matched wrong overload
+                // New call: ClampIfPresent(required, currentCoverage, prepared, "A", "B", "C")
+                TierClampRules.ClampIfPresent(requiredRaw, currentCoverage, prepared,
+                    "ExOnline_Kiosk", "ExOnline_Plan1", "ExOnline_Plan2");
+                TierClampRules.ClampIfPresent(requiredRaw, currentCoverage, prepared,
+                    "NonPurch_OneDriveKiosk", "Onedrive_Plan1", "Onedrive_Plan2");
+                TierClampRules.ClampIfPresent(requiredRaw, currentCoverage, prepared,
+                    "NonPurch_SharepointKiosk", "Sharepoint_Plan1", "Sharepoint_Plan2");
 
-                if (requiredRaw.Contains("EXCHANGEARCHIVE_ADDON") &&
-                    !currentCoverage.Contains("EXCHANGEARCHIVE_ADDON"))
-                    requiredRaw.Remove("EXCHANGEARCHIVE_ADDON");
+                // Archive: only keep if current coverage already includes it
+                if (requiredRaw.Contains("ExOnline_Arch") &&
+                    prepared.ComponentIndex.TryGetValue("ExOnline_Arch", out var archIdx) &&
+                    !currentCoverage.Test(archIdx))
+                    requiredRaw.Remove("ExOnline_Arch");
 
-                // Filter to known + currently covered components
+                // ── Filter to known + currently covered components ─────────────────
+                // FIX CS7036: FilterByCurrentCoverage requires (allIds, BitSet, PreparedCatalog, required, out dropped)
+                // Old call was missing allCatalogIds as first arg and PreparedCatalog as third arg
                 var requiredFinal = RequiredCoverageFilter.FilterByCurrentCoverage(
-                    allCatalogIds, currentCoverage, requiredRaw, out _);
+                    allCatalogIds, currentCoverage, prepared, requiredRaw, out _);
 
-                // Derive MinimumTier from solver — same logic as Steps 3-5
+                // ── Derive MinimumTier from solver ────────────────────────────────
                 string minimumTier;
                 if (requiredFinal.Count == 0 ||
                     profile.ActivityStatus is "Inactive" or "Blocked" or "LongIdle")
@@ -113,36 +133,62 @@ namespace LPCS.LicenseService.Services
                 }
                 else
                 {
-                    var result = resolver.FindCheapest(
-                        requiredFinal, priceMap,
-                        allowFrontline: true,
-                        minimumTierFloor: null,
-                        segment: profile.Segment ?? "Commercial",
-                        allowBusiness: true);
+                    // ── Resolve pricing (Tenant → Reseller → SuperAdmin → PriceList → ERP) ──
+                    // Needed because OptimizationRequest.PriceMap is a required member — the
+                    // solver prices candidates from THIS, never from raw catalog ERP price.
+                    //
+                    // NOTE: countryCode/currencyCode are hardcoded to match
+                    // OptimizationOrchestrator.RunAsync's own defaults ("EU"/"EUR").
+                    // If MapTenantFeaturesAsync's caller has tenant-specific
+                    // country/currency available, pass them through as method
+                    // parameters instead — same pattern as RunAsync(tenantId,
+                    // resellerId, countryCode, currencyCode).
+                    var priceMap = await _priceResolver.BuildPriceMapAsync(
+                        allSkus, tenantId, resellerId,
+                        countryCode: "NL",
+                        currencyCode: "EUR",
+                        segment: profile.Segment ?? "Commercial");
+
+                    var req = new OptimizationRequest
+                    {
+                        Segment = resolved.TenantType ?? "Commercial",
+                        UserType = string.IsNullOrWhiteSpace(profile.DetailedUserType)
+                                               ? null : profile.DetailedUserType,
+                        RequiredComponents = requiredFinal.ToArray(),
+                        PriceMap = priceMap,    // ← the fix
+                    };
+
+                    var result = LicenseOptimizer.FindCheapest(
+                        allSkus.Where(s => s.Purchasable && priceMap.ContainsKey(s.SkuId)).ToList(),
+                        prepared,
+                        req);
 
                     minimumTier = result.SelectedSkus.FirstOrDefault()?.Tier ?? "None";
                 }
 
-                // ── Write user_feature_requirements ──────────────────────────────
-                if (existing.TryGetValue(profile.TenantUserId, out var req))
+                // ── Upsert UserFeatureRequirement ─────────────────────────────────
+                if (existing.TryGetValue(profile.TenantUserId, out var req2))
                 {
-                    req.NeedsEmail = needsEmail;
-                    req.NeedsEmailKiosk = needsEmailKiosk;
-                    req.NeedsEmailPlan1 = needsEmailPlan1;
-                    req.NeedsEmailPlan2 = needsEmailPlan2;
-                    req.NeedsTeams = needsTeams;
-                    req.NeedsSharePoint = needsSharePoint;
-                    req.NeedsOneDrive = needsOneDrive;
-                    req.NeedsOfficeApps = needsOfficeApps;
-                    req.NeedsWord = needsWord;
-                    req.NeedsExcel = needsExcel;
-                    req.NeedsPowerPoint = needsPowerPoint;
-                    req.NeedsAdvancedCompliance = needsAdvancedCompliance;
-                    req.NeedsAdvancedSecurity = needsAdvancedSecurity;
-                    req.NeedsAdvancedAnalytics = needsAdvancedAnalytics;
-                    req.MinimumTier = minimumTier;
-                    req.ComputedAt = now;
-                    req.UpdatedAt = now;
+                    req2.NeedsEmail = needsEmail;
+                    req2.NeedsEmailKiosk = needsEmailKiosk;
+                    req2.NeedsEmailPlan1 = needsEmailPlan1;
+                    req2.NeedsEmailPlan2 = needsEmailPlan2;
+                    req2.NeedsTeams = needsTeams;
+                    req2.NeedsSharePoint = needsSharePoint;
+                    req2.NeedsOneDrive = needsOneDrive;
+                    req2.NeedsOfficeApps = needsOfficeApps;
+                    req2.NeedsWord = needsWord;
+                    req2.NeedsExcel = needsExcel;
+                    req2.NeedsPowerPoint = needsPowerPoint;
+                    req2.NeedsAdvancedCompliance = needsAdvancedCompliance;
+                    req2.NeedsAdvancedSecurity = needsAdvancedSecurity;
+                    req2.NeedsAdvancedAnalytics = needsAdvancedAnalytics;
+                    req2.NeedsIntune = needsIntune;
+                    req2.NeedsDefenderEndpoint = needsDefenderEndpoint;
+                    req2.NeedsWindowsEnterprise = needsWindowsEnterprise;
+                    req2.MinimumTier = minimumTier;
+                    req2.ComputedAt = now;
+                    req2.UpdatedAt = now;
                 }
                 else
                 {
@@ -165,10 +211,13 @@ namespace LPCS.LicenseService.Services
                         NeedsAdvancedCompliance = needsAdvancedCompliance,
                         NeedsAdvancedSecurity = needsAdvancedSecurity,
                         NeedsAdvancedAnalytics = needsAdvancedAnalytics,
+                        NeedsIntune = needsIntune,
+                        NeedsDefenderEndpoint = needsDefenderEndpoint,
+                        NeedsWindowsEnterprise = needsWindowsEnterprise,
                         MinimumTier = minimumTier,
                         ComputedAt = now,
                         CreatedAt = now,
-                        UpdatedAt = now
+                        UpdatedAt = now,
                     });
                 }
             }
@@ -185,23 +234,40 @@ namespace LPCS.LicenseService.Services
             return profiles.Count;
         }
 
-        private static HashSet<string> BuildCurrentCoverageComponents(
+        // ── Build BitSet coverage from current license assignments ────────────────
+        // FIX: old BuildCurrentCoverageComponents returned HashSet<string>.
+        //      TierClampRules and RequiredCoverageFilter both expect BitSet.
+        //      Use PreparedCatalog.CoverageBits to build a BitSet directly.
+
+        private static BitSet BuildCurrentCoverage(
             List<UserLicenseAssignment> assignments,
-            List<LicenseComponentMap> catalog,
-            CatalogResolver resolver)
+            PreparedCatalog prepared)
         {
-            var covered = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var covered = BitSet.Create(prepared.ComponentIndex.Count);
+
             foreach (var a in assignments)
             {
-                var entry = catalog.FirstOrDefault(c =>
-                    string.Equals(c.SkuId, a.SkuPartNumber, StringComparison.OrdinalIgnoreCase) ||
-                    (a.ProductName != null &&
-                     string.Equals(c.ProductName, a.ProductName, StringComparison.OrdinalIgnoreCase)));
-                if (entry == null) continue;
-                covered.Add(entry.SkuId);
-                foreach (var inc in resolver.GetAllIncludes(entry.SkuId))
-                    covered.Add(inc);
+                // Resolve assignment → catalog SkuId
+                string? skuId = null;
+
+                if (!string.IsNullOrWhiteSpace(a.SkuPartNumber) &&
+                    prepared.SkuById.ContainsKey(a.SkuPartNumber))
+                    skuId = a.SkuPartNumber;
+
+                else if (!string.IsNullOrWhiteSpace(a.SkuPartNumber) &&
+                         prepared.AliasToId.TryGetValue(a.SkuPartNumber, out var aliasId))
+                    skuId = aliasId;
+
+                else if (!string.IsNullOrWhiteSpace(a.ProductName) &&
+                         prepared.AliasToId.TryGetValue(a.ProductName, out var nameId))
+                    skuId = nameId;
+
+                if (skuId is null) continue;
+
+                if (prepared.CoverageBits.TryGetValue(skuId, out var bits))
+                    covered.OrWith(bits);
             }
+
             return covered;
         }
     }

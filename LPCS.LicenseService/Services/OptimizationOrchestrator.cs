@@ -37,7 +37,7 @@ namespace LPCS.LicenseService.Services
             var step1Count = await _step1.ClassifyTenantAsync(tenantId, resellerId);
 
             // ── Step 2: Map feature requirements ─────────────────────────────────
-            var step2Count = await _step2.MapTenantFeaturesAsync(tenantId);
+            var step2Count = await _step2.MapTenantFeaturesAsync(tenantId, resellerId);
 
             // ── Steps 3-5: Map components → recommend → calculate savings ─────────
             var summary = await _steps345.RunForTenantAsync(
